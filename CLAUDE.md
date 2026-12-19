@@ -41,9 +41,10 @@ Raw input: `raw_events_17_06.csv` (event-level, clean column names + `silent_aba
 | 2     | `stage_2_concurrencies_and_explode.py`         | `df_1_not_merged_2_merged.csv`, `merged_session.csv`                                                         | `df_exploded_all_data.csv`, `before_third_stage_all_data.csv`               |
 | 3     | `stage_3_creating_choicesets_from_exploded.py` | `df_1_not_merged_2_merged.csv`, `df_exploded_all_data.csv`                                                   | `df_choicesets_<date>.csv`                                                    |
 | 4     | `stage_4_analysis_prep.py`                     | `df_choicesets_<date>.csv` (newest by default), `df_1_not_merged_2_merged.csv`, `df_exploded_all_data.csv`, `merged_session.csv` | `df_reg_ready_<date>.csv`                                                     |
+| 5     | `stage_5_performance_tables.py`                | `df_choicesets_<date>.csv` (newest by default), `df_1_not_merged_2_merged.csv`, `df_exploded_all_data.csv`, `merged_session.csv` | `df_session_prio_<date>.csv`, `df_agent_perf_<date>.csv`                      |
 | ✓    | `validation/official_checker_18_04.py`         | `df_choicesets_<date>.csv` (newest by default), `df_1_not_merged_2_merged.csv`, `df_exploded_all_data.csv` | validation report (stdout)                                                      |
 
-Stage 4 is **not** part of `run_pipeline.py` — it is a post-pipeline analysis-prep step, run by hand like the checker.
+Stages 4 and 5 are **not** part of `run_pipeline.py` — they are post-pipeline steps, run by hand like the checker. Stage 5 reads the **Stage 3** table, not Stage 4's.
 
 ---
 
@@ -404,6 +405,92 @@ session_progress_left_customers index arithmetic, multi-message turns, `n_prior_
 turn-wise word cap on the whole file (max 200; exactly the 1,627 rows with a raw total above
 200 changed, each to 200).
 
+## Stage 5 — Performance tables (prioritization counts, throughput, 1/LOS)
+
+`src/stage_5_performance_tables.py`, added 2026-12-19. For the "does the way agents prioritize
+make the system better managed?" hypotheses (note of 8 May 2026, `docs/Note_May_8_2026.pdf`
+pp. 1, 3): prioritization measures next to performance measures. Whole-conversation /
+whole-agent quantities built from the choices themselves, so **not clogit covariates**
+(look-ahead and circular) — written to their own tables, not joined onto Stage 4.
+**Full column reference (for the research team): `docs/stage_5_variables.md`** — keep it in
+sync when a Stage 5 column changes. Stage 4 itself was not changed. Overlap with Stage 4
+(verified on `df_reg_ready_13_10_2026.csv`): `n_customer_msgs` = `session_progress_total_customers`
+and `n_customer_msgs + n_agent_replies` = `session_progress_total_all_msg` on every row;
+`queue_time` ≈ `session_queue_time` (differs only on 287 transferred sessions: first vs. the
+choosing agent's subsession); `session_start` ≈ `first_msg_time` (differs only on 1,007
+agent-opened sessions: first event vs. first customer message).
+
+```
+python src/stage_5_performance_tables.py                      # newest df_choicesets_*.csv
+python src/stage_5_performance_tables.py --choicesets df_choicesets_17_08_2026.csv
+```
+
+Runtime ~20 s. Writes `df_session_prio_<date>.csv` (one row per session, 316,169 × 27) and
+`df_agent_perf_<date>.csv` (one row per agent, 932 × 23). Numbers below are from
+`df_choicesets_17_08_2026.csv` → `*_19_12_2026.csv`.
+
+**The four prioritization counts** — per (session, agent), summed to session and agent:
+
+| # | Column | Definition | Total |
+|---|---|---|---|
+| 1 | `n_chosen_competing` | Stage 3 chosen row, set size > 1 | 646,734 |
+| 2 | `n_chosen_alone` | Stage 3 chosen row in a one-alternative set (1,224,002) **+** agent replies Stage 2 never made a choice moment (agent had ≤ 1 session open) that answered a waiting turn (39,525) or are a `flag=1` re-engagement with an earlier customer message (2,964, Option-3 analogue) | 1,266,491 |
+| 3 | `n_ignored` | Stage 3 chosen=0 row, outside the last lag | 727,526 |
+| 4 | `n_ignored_last_lag` | Stage 3 chosen=0 row, inside the last lag | 26,309 |
+
+Plus `r_<count>` = count / `n_choice_events` (sum of the four; sums to 1, so enter at most
+three), and the note's headline ratios `chosen_vs_ignored` = (1)/((1)+(3)) and
+`chosen_vs_ignored_incl_alone` = ((1)+(2))/((1)+(2)+(3)), both without the last lag. 869
+replies outside Stage 2 answered nothing (proactive openers) and are not counted.
+
+Decisions (agreed 2026-12-19):
+- **"Ignored" only while the customer was waiting** = Stage 3 rows. The Stage 2
+  concurrency lists hold 9.86M not-chosen appearances, of which 58% are after the session's
+  last event (the ~20 min before `chat_end`), 34% mid-session with nothing pending, and only
+  7.6% (= the 753,835 Stage 3 ignores) a genuinely waiting customer. The note's example (100
+  last-lag ignores vs 20 others) looks like it was counted on the lists.
+- **Last lag = the customer's final turn that is never answered**: no agent reply to the
+  session at or after `T` (any agent). 3.5% of ignores, 7,153 sessions. The broader
+  alternative "the final customer turn, answered or not" would be 28.1% and would discard
+  real decisions (final questions the agent did answer).
+- **Stage 3 table, not Stage 4's** — Stage 4 drops one-alternative sets (count 2) and the
+  waiting-time outliers (the longest ignores).
+
+**Customer wait (measure (a))** — `wait_mean / wait_sd / wait_max / n_answered_turns` over
+every reply that answered a pending turn (choice moment or not), with Stage 3's exact
+pending-turn rule. Per answered turn: median 58 s, p90 300 s. Never-answered last-lag turns
+are not in it.
+
+**Agent performance** — served = at least one reply by the agent; `id_rep = 1` excluded.
+- `agent_throughput` = `agent_n_sessions / agent_active_hours`: each served session counted
+  once; active hour = calendar hour (`end_time // 3600`) with ≥ 1 reply. Median 2.78/h.
+  `agent_throughput_touched` is the literal "group by agent and hour" version (unique sessions
+  replied to per active hour, averaged): a session spanning k hours counts k times, so it
+  credits slow agents (median 4.44; corr 0.87 with the main one).
+- `agent_mean_los` / `agent_median_los`: LOS per (session, agent) = last − first event
+  carrying this agent's id (Stage 1 propagates the id onto the subsession's customer messages,
+  so transfers split). First event = agent-visible moment (type-7 fix). **Not**
+  `chat_end_time` (timeout stamp ~20 min late). `agent_inv_los = 3600 / agent_mean_los`
+  (1/mean, not mean of 1/LOS): median 1.33 sessions/h. LOS is long-tailed (session median
+  25 min, mean 49 min, p90 2 h) — use the median for a robustness check.
+- `corr(agent_throughput, agent_inv_los) = −0.05`: agents who finish each customer faster do
+  not serve more per hour, i.e. they run fewer conversations in parallel (Little's law:
+  throughput ≈ concurrency × 1/LOS; implied concurrency median 2.0, corr 0.53 with the
+  agent's mean `workload`).
+- 103 agents served < 50 sessions — noisy; filter on `agent_n_sessions`.
+
+**Session outcome fields** (from `merged_session.csv`): `outcome` and `answer_csat` /
+`chat_sentiment` of the final subsession, `queue_time` of the first. `answer_csat` is 0 on 94%
+of sessions — presumably no survey answer, treat 0 as missing. `answer_nps` and `score` are 0
+on every row and are not carried. `id_session` is unique in this data (no session spans more
+than a day, despite the docs' warning), so per-session grouping is safe.
+
+**Verified:** the pending-turn rule reproduces Stage 3's `n_messages` and `waiting_time` on
+all 1,630,865 normal chosen rows (the script checks this every run); 300 random sessions
+(counts, ratios, waits) and 25 random agents (all six performance columns) re-derived by
+brute-force loops — 0 mismatches; agent count totals equal session totals except the 42
+`id_rep = 1` replies.
+
 ## Checker — `official_checker_18_04.py`
 
 Rewritten to match the current pipeline. Run from the repo root:
@@ -553,4 +640,4 @@ Segmented sampling via `choose_choicets` / `segment_choice`, now seeded (`--seed
   `E:\Users\Tamir\OneDrive - Technion\Service_Systems_Research` (repo, data and history came
   along; last commit before the move `ca05861`). The folder holds ~16 GB of `big_code_*.txt`
   logs plus ~6 GB of CSVs, which OneDrive will try to sync.
-- Reference docs: `README.md` + `CLAUDE.md` (root), `docs/data_documentation.md`, `validation/Algorithem_Checker.txt`.
+- Reference docs: `README.md` + `CLAUDE.md` (root), `docs/data_documentation.md`, `docs/stage_5_variables.md`, `validation/Algorithem_Checker.txt`.

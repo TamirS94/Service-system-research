@@ -231,11 +231,14 @@ src/
   stage_2_concurrencies_and_explode.py       ← concurrency extraction, exploded choice-set table
   stage_3_creating_choicesets_from_exploded.py ← pending-turn aggregation, final choice-set table
   run_pipeline.py                            ← orchestrator: chains Stage 1 → 2 → 3
+  stage_4_analysis_prep.py                   ← post-pipeline: regression-ready choice-set table
+  stage_5_performance_tables.py              ← post-pipeline: session/agent prioritization & performance tables
 validation/
   official_checker_18_04.py                  ← validation functions (validate_n_messages, checker)
   Algorithem_Checker.txt                     ← algorithm documentation
 docs/
   data_documentation.md                      ← full field/dictionary reference
+  stage_5_variables.md                       ← column reference for the Stage 5 performance tables
   *.pdf                                       ← reference documents
 <root>/
   README.md, CLAUDE.md                       ← project documentation

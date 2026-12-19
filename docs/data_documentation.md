@@ -14,6 +14,10 @@ This summarizes the fields and dictionaries relevant to the choice-set analysis 
 | Agent Session | Not used | Agent shift-level status events |
 | Agent Wait | Not used | Agent idle time during parallel chats |
 
+This file describes the provider's raw fields. Variables the pipeline derives for the
+session- and agent-level performance tables (prioritization counts, throughput, 1/LOS) are
+documented in [stage_5_variables.md](stage_5_variables.md).
+
 ---
 
 ## Session Events Table — Field Reference

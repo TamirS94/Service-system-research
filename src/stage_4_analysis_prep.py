@@ -109,13 +109,44 @@ What it does
     sessions of a set, so - unlike the choice-moment clock - usable as main
     effects.
 
-11. **`session_*` metadata** - fields of `merged_session.csv` fixed at assignment:
+11. **`customer_response_time`** - the other side of the clock: the turn's first
+    customer message minus the agent's last reply in that session at or before
+    it, i.e. how long the **agent** waited for this customer to come back. NA
+    when the agent has not replied in that session yet (the turn opens the
+    session); `is_agent_first_turn` marks exactly those rows. Dropping rows
+    breaks choice sets, so filter with `src/filter_for_models.py`, which
+    re-applies the set rules. On a normal (`flag == 0`) row it satisfies
+    `customer_response_time + waiting_time == time_since_agent_last_replied`
+    exactly, and the step verifies that.
+
+12. **`session_words_so_far_*`** - how many words the conversation holds **as of
+    the choice moment**: `_customers` (customer messages up to and including this
+    turn), `_agent` (the agent's replies strictly before T, so the reply being
+    written at T never counts itself) and `_all_msg` (the two added). The clean,
+    no-look-ahead counterpart of `session_words_total`, and alternative-varying,
+    so these can be main effects. Counted over the whole session rather than the
+    agent's leg - a transferred session's new agent still reads what came before.
+
+13. **`active_concurrency_*min`** - how many of the agent's concurrent sessions
+    were still *alive* just before the choice moment: a session counts when any
+    message in it, customer or agent, falls in `[T - window, T)`. `workload`
+    keeps counting a session from assignment to the generous `chat_end_time`
+    stamp even while nothing happens in it; this is the version with a pulse.
+    Counted over Stage 2's **full concurrency pool**, so it is `<= workload` by
+    construction. Set-level (constant within a stratum) - interactions or sample
+    splits only. Windows: 10 min (headline), 5 / 8 / 12 / 15 min as robustness.
+
+14. **`session_*` metadata** - fields of `merged_session.csv` fixed at assignment:
     `session_queue_time`, `session_first_conv` / `session_is_first_conv`,
     `session_origin`, `session_engagement_skill`, `session_id_initiator` /
     `session_initiator_type`, and `session_workload_at_assignment` (Stage 2's
     concurrency mask evaluated at the session's own `queue_exit_time`). Joined
     on (session, the choice set's agent), so a transferred session gets the
-    subsession of the agent making this choice. Look-ahead fields are left out.
+    subsession of the agent making this choice. Look-ahead fields are left out,
+    with one deliberate exception: `session_words_total` /
+    `session_words_visitor` / `session_words_agent`, the session leg's word
+    counts (requested after the 2026-11-02 meeting). They sum the whole session,
+    so they are descriptive, not clean controls.
 
 Inputs (all read from the repo root, like every other stage)
 ------------------------------------------------------------
@@ -161,6 +192,10 @@ DEFAULT_SESSIONS = "merged_session.csv"  # session metadata (Stage 2 input)
 SHIFT_GAP_SEC = 3600  # a gap this long in an agent's replies ends a shift
 WORDS_CAP = 200  # a turn with more words than this counts as this many
 SENTIMENT_CAP = 3  # a turn's summed sentiment is clipped to [-this, +this]
+# "active concurrency" windows (sec): a concurrent session counts as active when
+# it saw any message - customer or agent - within this many seconds before T.
+# The first one is the headline column; the others are robustness variants.
+ACTIVE_WINDOWS = (600, 300, 480, 720, 900)
 
 
 def log(msg=""):
@@ -391,6 +426,241 @@ def add_session_history(df: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
     log(
         f"   time_since_agent_last_replied (sec): median {np.median(since[ok]):.0f}, "
         f"p90 {np.quantile(since[ok], 0.9):.0f}, NA {100 * (~ok).mean():.1f}%"
+    )
+    return df
+
+
+# ------------------------------------------------------------------
+# 5b. customer_response_time (the agent's own waiting time)
+# ------------------------------------------------------------------
+def add_customer_response_time(df: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
+    """The other side of the clock: how long the AGENT waited for the customer.
+
+    `customer_response_time` - the turn's first customer message minus the
+                               agent's last reply in that session at or before
+                               it, i.e. how long it took this customer to come
+                               back after the agent wrote. NA when the agent has
+                               not replied in that session yet.
+    `is_agent_first_turn`    - 1 exactly on those NA rows (the turn is the
+                               session's opening customer turn, so there is no
+                               earlier reply to measure from). Filter on this
+                               column rather than on the NA, and remember that
+                               dropping rows breaks choice sets - use
+                               `src/filter_for_models.py`, which repairs them.
+
+    Same packed-key searchsorted as `add_session_history`, but the cut point is
+    the turn's own first message (`end_time`), not the choice moment, and the
+    side is "right": a reply sharing the message's whole second counts as having
+    come first, which is Stage 1's canonical tie order and Stage 3's `>=` rule.
+    Response time is therefore 0 on a tie, never measured back to an older reply.
+
+    On `flag == 1` Option-3 rows the turn was reconstructed from an already
+    answered turn, so the value is that turn's response time - a real number, but
+    not something the agent was waiting for at T. `--flag0-only` in the filter
+    script removes those sets.
+    """
+    ev2 = events.loc[events["event_type"] == 2, ["id_session", "end_time"]]
+    codes, _ = pd.factorize(pd.concat([ev2["id_session"], df["id_session"]]), sort=True)
+    ev_code = codes[: len(ev2)]
+    row_code = codes[len(ev2) :]
+
+    SHIFT = np.int64(1) << 31  # end_time (< 2^31) never collides with the code
+    key_ev = np.sort(
+        ev_code.astype("int64") * SHIFT + ev2["end_time"].to_numpy("int64")
+    )
+    base = row_code.astype("int64") * SHIFT  # start of this session's block
+
+    turn_start = df["end_time"].to_numpy("int64")  # first message of the turn
+    pos = np.searchsorted(key_ev, base + turn_start, side="right")
+    start = np.searchsorted(key_ev, base, side="left")
+    has_prev = pos > start
+
+    prev_reply = np.where(has_prev, key_ev[np.maximum(pos - 1, 0)] - base, 0)
+    rt = np.where(has_prev, turn_start - prev_reply, np.nan)
+
+    df["customer_response_time"] = pd.array(rt, dtype="Float64").astype("Int64")
+    df["is_agent_first_turn"] = (~has_prev).astype("int8")
+
+    ok = has_prev
+    log(
+        f"   customer_response_time (sec): median {np.median(rt[ok]):.0f}, "
+        f"p90 {np.quantile(rt[ok], 0.9):.0f}, max {rt[ok].max():.0f}, "
+        f"zero (same-second reply) {100 * (rt[ok] == 0).mean():.2f}%"
+    )
+    log(
+        f"   is_agent_first_turn: {int((~ok).sum()):,} rows ({100 * (~ok).mean():.1f}%) have no "
+        f"earlier reply in the session -> NA"
+    )
+    sets_hit = df.loc[~ok, "choice_set"].nunique()
+    chosen_hit = int(((~ok) & (df["chosen"] == 1)).sum())
+    log(
+        f"      they sit in {sets_hit:,} of {df['choice_set'].nunique():,} sets "
+        f"({100 * sets_hit / df['choice_set'].nunique():.1f}%) and {chosen_hit:,} of them are the chosen row"
+    )
+    # Self-check: on a normal (flag == 0) row the turn is unanswered, so the last
+    # reply before T is also the last reply before the turn - which makes
+    # response_time + waiting_time == time_since_agent_last_replied exactly.
+    if {"time_since_agent_last_replied", "waiting_time", "flag"} <= set(df.columns):
+        m = ok & (df["flag"] == 0) & df["time_since_agent_last_replied"].notna()
+        lhs = df.loc[m, "customer_response_time"].astype("int64") + df.loc[m, "waiting_time"]
+        agree = (lhs == df.loc[m, "time_since_agent_last_replied"]).mean()
+        log(
+            f"   check: response_time + waiting_time == time_since_agent_last_replied on "
+            f"{100 * agree:.2f}% of the {int(m.sum()):,} flag==0 rows where both exist"
+        )
+    return df
+
+
+# ------------------------------------------------------------------
+# 5c. active concurrency (set-level)
+# ------------------------------------------------------------------
+def add_active_concurrency(
+    df: pd.DataFrame, events: pd.DataFrame, exploded_path: str, windows=ACTIVE_WINDOWS
+) -> pd.DataFrame:
+    """How many of the agent's concurrent sessions were *alive* just before T.
+
+    `workload` counts every session Stage 2 considers concurrent, i.e. from
+    assignment until the generous `chat_end_time` stamp - a session keeps
+    counting while nothing at all happens in it. This counts only the ones with a
+    pulse: a concurrent session is **active** when any message in it, customer
+    message or agent reply, has `end_time` in `[T - window, T)`.
+
+    Computed over Stage 2's **full concurrency pool** (every row of the exploded
+    table for this choice set, not only the alternatives Stage 3 kept), so
+    `active_concurrency_* <= workload` by construction.
+
+    Set-level - constant within a stratum, like `workload` and `set_size`, so it
+    can only enter a clogit as an interaction or a sample split.
+    """
+    expl = pd.read_csv(
+        exploded_path, usecols=["index", "time", "concurrent_sessions"]
+    )
+    expl = expl[expl["index"].isin(set(df["choice_set"].unique()))].reset_index(drop=True)
+
+    # last event of ANY type in that session, strictly before T
+    codes, _ = pd.factorize(
+        pd.concat([events["id_session"], expl["concurrent_sessions"]]), sort=True
+    )
+    ev_code = codes[: len(events)]
+    alt_code = codes[len(events) :]
+
+    SHIFT = np.int64(1) << 31
+    key_ev = np.sort(
+        ev_code.astype("int64") * SHIFT + events["end_time"].to_numpy("int64")
+    )
+    base = alt_code.astype("int64") * SHIFT
+    t = expl["time"].to_numpy("int64")
+
+    pos = np.searchsorted(key_ev, base + t, side="left")  # strictly before T
+    start = np.searchsorted(key_ev, base, side="left")
+    has_ev = pos > start
+    last_ev = np.where(has_ev, key_ev[np.maximum(pos - 1, 0)] - base, 0)
+    gap = np.where(has_ev, t - last_ev, np.iinfo("int64").max)
+
+    cols = {}
+    for w in windows:
+        name = f"active_concurrency_{w // 60}min"
+        expl[name] = (gap <= w).astype("int16")
+        cols[name] = name
+    counts = expl.groupby("index")[list(cols)].sum()
+
+    for name in cols:
+        df[name] = df["choice_set"].map(counts[name]).astype("Int32")
+
+    head = f"active_concurrency_{windows[0] // 60}min"
+    log(
+        f"   pool rows read: {len(expl):,} for {expl['index'].nunique():,} choice sets; "
+        f"sessions with no event before T: {int((~has_ev).sum()):,}"
+    )
+    for name in cols:
+        c = df[name]
+        log(
+            f"   {name}: mean {c.mean():.2f}, median {c.median():.0f}, p90 {c.quantile(0.9):.0f}, "
+            f"max {c.max()}  ({100 * c.mean() / df['workload'].mean():.0f}% of workload on average)"
+        )
+    log(
+        f"   workload for comparison: mean {df['workload'].mean():.2f}; "
+        f"rows where {head} > workload: {int((df[head] > df['workload']).sum()):,} (must be 0); "
+        f"unmatched choice sets: {int(df[head].isna().sum()):,}"
+    )
+    return df
+
+
+# ------------------------------------------------------------------
+# 5d. words written so far (alternative-varying, no look-ahead)
+# ------------------------------------------------------------------
+def add_words_so_far(df: pd.DataFrame, events: pd.DataFrame) -> pd.DataFrame:
+    """How many words this conversation holds **as of the choice moment**.
+
+    `session_words_so_far_customers` - words in the session's customer messages
+                                       up to and including this turn.
+    `session_words_so_far_agent`     - words in the agent's replies before T.
+    `session_words_so_far_all_msg`   - the two added together: the size of the
+                                       conversation the agent is looking at.
+
+    The clean counterpart of `session_words_total` (which sums the whole session,
+    including what is written after T). No look-ahead, alternative-varying, so
+    these can be clogit main effects.
+
+    Cut points, deliberately asymmetric:
+      * customer messages `end_time <= T` - Stage 3 counts a message sharing the
+        reply's whole second as pending (its `>=` rule), so the turn the row
+        describes is always fully included. The step verifies that.
+      * agent replies `end_time < T` - **strictly**, so the reply the agent is
+        writing at T never counts itself. Including it would put the chosen
+        session's own reply length into a covariate of the chosen row.
+
+    Counted over the whole session, not the agent's leg: a transferred session's
+    new agent still reads what the customer wrote to the previous one. That is
+    why these can exceed the per-leg `session_words_*` totals on the 0.2% of rows
+    whose session was transferred; the step reports how many.
+
+    `all_msg == customers + agent` by construction - never put all three in one
+    model.
+    """
+    SHIFT = np.int64(1) << 31  # end_time (< 2^31) never collides with the code
+    codes, _ = pd.factorize(
+        pd.concat([events["id_session"], df["id_session"]]), sort=True
+    )
+    ev_code = codes[: len(events)]
+    base = codes[len(events) :].astype("int64") * SHIFT
+    t = df["chosen_time"].to_numpy("int64")
+
+    end = events["end_time"].to_numpy("int64")
+    words = events["number_words"].to_numpy("int64")
+    etype = events["event_type"].to_numpy()
+
+    def words_before(mask: np.ndarray, side: str) -> np.ndarray:
+        """Summed `number_words` of the masked events of each row's session, up to T."""
+        key = ev_code[mask].astype("int64") * SHIFT + end[mask]
+        order = np.argsort(key, kind="stable")
+        key = key[order]
+        cum = np.concatenate([[0], np.cumsum(words[mask][order])])
+        hi = np.searchsorted(key, base + t, side=side)
+        lo = np.searchsorted(key, base, side="left")
+        return cum[hi] - cum[lo]
+
+    cust = words_before(etype == 1, "right")  # <= T (the pending turn is included)
+    agent = words_before(etype == 2, "left")  # <  T (never the reply made at T)
+
+    df["session_words_so_far_customers"] = cust.astype("int32")
+    df["session_words_so_far_agent"] = agent.astype("int32")
+    df["session_words_so_far_all_msg"] = (cust + agent).astype("int32")
+
+    for name in (
+        "session_words_so_far_customers",
+        "session_words_so_far_agent",
+        "session_words_so_far_all_msg",
+    ):
+        c = df[name]
+        log(
+            f"   {name}: median {c.median():.0f}, mean {c.mean():.1f}, "
+            f"p90 {c.quantile(0.9):.0f}, max {c.max():,}"
+        )
+    turn = df["number_words_raw"] if "number_words_raw" in df else df["number_words"]
+    log(
+        f"   check: customers-so-far >= this turn's own words on "
+        f"{100 * (cust >= turn).mean():.2f}% of rows (must be 100)"
     )
     return df
 
@@ -881,12 +1151,29 @@ def add_session_metadata(
                                  was assigned: Stage 2's mask
                                  `queue_exit_time' < t <= chat_end_time'` evaluated
                                  at t = this session's `queue_exit_time`
+        session_words_total      words in the whole session leg (visitor + agent)
+        session_words_visitor    words the customer wrote in it
+        session_words_agent      words the agent wrote in it
+
+    The three word totals are the exception to the no-look-ahead rule below: they
+    sum the whole session, including messages written after T, so they are
+    descriptive / segmentation variables, not clean controls (same status as
+    `session_progress_total_*`). Requested after the 2026-11-02 meeting.
+    They are per **agent leg**, like every other column here: for the 479
+    transferred sessions each agent's metadata row carries only its own leg
+    (verified: 477 of the 479 carry different totals), and `total_number_words`
+    is exactly `visitor_number_words + agent_number_words` (100% of rows;
+    `other_number_words` is counted elsewhere and is not included). Verified
+    against our own event stream: the provider's visitor / agent totals equal the
+    summed `number_words` of the session leg's type-1 / type-2 events on 100% of
+    316,614 legs.
 
     Known-abandonment sessions (`outcome == 4`) are dropped first, as in Stage 2.
     Deliberately NOT carried: anything summarising the whole session or its end
-    (outcome, transfer_agent, NPS/CSAT, chat_sentiment, score, *_sent, total_*,
-    inner_wait, other_time, is_interactive) - all look-ahead. `first_sent` is
-    skipped too: it equals the first message's sentiment on only 54% of sessions.
+    (outcome, transfer_agent, NPS/CSAT, chat_sentiment, score, *_sent, the other
+    total_* / duration totals, inner_wait, other_time, is_interactive) - all
+    look-ahead. `first_sent` is skipped too: it equals the first message's
+    sentiment on only 54% of sessions.
     """
     meta_cols = [
         "id_session",
@@ -900,6 +1187,9 @@ def add_session_metadata(
         "origin",
         "engagement_skill",
         "id_initiator",
+        "visitor_number_words",
+        "agent_number_words",
+        "total_number_words",
     ]
     s = pd.read_csv(
         sessions_path, skipinitialspace=True, usecols=lambda c: c.strip() in meta_cols
@@ -962,6 +1252,10 @@ def add_session_metadata(
     df["session_id_initiator"] = take("id_initiator", "Int64")
     df["session_initiator_type"] = take("initiator_type", "Int8")
     df["session_workload_at_assignment"] = take("workload_at_assignment", "Int32")
+    # Look-ahead (whole session, both sides) - descriptive use only.
+    df["session_words_total"] = take("total_number_words", "Int32")
+    df["session_words_visitor"] = take("visitor_number_words", "Int32")
+    df["session_words_agent"] = take("agent_number_words", "Int32")
 
     # --- checks ---------------------------------------------------------------
     n_fb = int((fallback & found).sum())
@@ -999,6 +1293,25 @@ def add_session_metadata(
         f"   session_workload_at_assignment: mean {w.mean():.2f}, median {w.median():.0f}, "
         f"p90 {w.quantile(0.9):.0f}  (vs workload at T: mean {df['workload'].mean():.2f})"
     )
+    split_ok = (
+        sessions["session_words_total"]
+        == sessions["session_words_visitor"] + sessions["session_words_agent"]
+    ).mean()
+    log(
+        f"   session_words_total (per agent leg, LOOK-AHEAD): median "
+        f"{sessions['session_words_total'].median():.0f}, "
+        f"p90 {sessions['session_words_total'].quantile(0.9):.0f}, "
+        f"max {sessions['session_words_total'].max():.0f}; visitor median "
+        f"{sessions['session_words_visitor'].median():.0f}, agent median "
+        f"{sessions['session_words_agent'].median():.0f}"
+    )
+    log(f"      check: total == visitor + agent on {100 * split_ok:.2f}% of sessions")
+    if "session_words_so_far_customers" in df.columns:
+        over = int((df["session_words_so_far_customers"] > df["session_words_visitor"]).sum())
+        log(
+            f"      rows where words-so-far exceeds this leg's visitor total: {over:,} "
+            f"(transferred sessions only - so-far counts the whole session, these totals the leg)"
+        )
     return df
 
 
@@ -1138,18 +1451,18 @@ def main():
     log(f"sessions    : {args.sessions}")
     log(f"output      : {out_path}\n")
 
-    log("[1/15] loading the choice-set table...")
+    log("[1/18] loading the choice-set table...")
     df = pd.read_csv(cs_path, nrows=args.nrows)
     df.columns = df.columns.str.strip()
     log(f"   {len(df):,} rows x {df.shape[1]} cols  ({time.time() - t0:.0f}s)")
 
-    log("\n[2/15] dropping single-alternative choice sets...")
+    log("\n[2/18] dropping single-alternative choice sets...")
     df = filter_multi_alternative(df)
 
     # Outliers go BEFORE anything set-dependent (set_size, FCFS): a partial removal
     # can take out a set's FCFS row or shrink it to one alternative. P99 is still
     # taken over the size-filtered table, as before.
-    log("\n[3/15] remove waiting time outliers...")
+    log("\n[3/18] remove waiting time outliers...")
     df = remove_waiting_time_outliers(df)
     log("   re-applying the size filter (partial removals can leave a singleton)...")
     df = filter_multi_alternative(df)
@@ -1166,10 +1479,10 @@ def main():
             f"anyway; use --drop-no-chosen to remove them here"
         )
 
-    log("\n[4/15] FCFS (first come, first served)...")
+    log("\n[4/18] FCFS (first come, first served)...")
     df = add_fcfs(df, args.fcfs_basis)
 
-    log("\n[5/15] loading the event stream + stickiness...")
+    log("\n[5/18] loading the event stream + stickiness...")
     events = pd.read_csv(
         args.events,
         usecols=[
@@ -1189,36 +1502,45 @@ def main():
     log(f"   {len(events):,} events")
     df = add_stickiness(df, events, args.exploded)
 
-    log("\n[6/15] session_progress_left_customers (customer messages left)...")
+    log("\n[6/18] session_progress_left_customers (customer messages left)...")
     df = add_session_progress(df, events)
 
-    log("\n[7/15] session_progress_left_all_msg (all messages left: customer + agent)...")
+    log("\n[7/18] session_progress_left_all_msg (all messages left: customer + agent)...")
     df = add_session_msgs_left(df, events)
 
     log(
-        "\n[8/15] session history at T (n_prior_agent_replies, time_since_agent_last_replied)..."
+        "\n[8/18] session history at T (n_prior_agent_replies, time_since_agent_last_replied)..."
     )
     df = add_session_history(df, events)
 
-    log("\n[9/15] time of day...")
+    log("\n[9/18] customer_response_time (the agent's own waiting time)...")
+    df = add_customer_response_time(df, events)
+
+    log(f"\n[10/18] active concurrency ({', '.join(str(w // 60) + 'min' for w in ACTIVE_WINDOWS)})...")
+    df = add_active_concurrency(df, events, args.exploded, ACTIVE_WINDOWS)
+
+    log("\n[11/18] words written so far (session_words_so_far_*)...")
+    df = add_words_so_far(df, events)
+
+    log("\n[12/18] time of day...")
     df = add_time_of_day(df)
 
-    log(f"\n[10/15] truncating number_words at {args.words_cap}...")
+    log(f"\n[13/18] truncating number_words at {args.words_cap}...")
     df = truncate_number_words(df, args.words_cap)
 
-    log(f"\n[11/15] truncating sentiment at +-{args.sentiment_cap}...")
+    log(f"\n[14/18] truncating sentiment at +-{args.sentiment_cap}...")
     df = truncate_sentiment(df, args.sentiment_cap)
 
-    log("\n[12/15] sentiment_type over the whole turn...")
+    log("\n[15/18] sentiment_type over the whole turn...")
     df = add_sentiment_type_turn(df)
 
-    log("\n[13/15] sentiment sign dummies...")
+    log("\n[16/18] sentiment sign dummies...")
     df = add_sentiment_dummies(df)
 
-    log("\n[14/15] the session's first customer message...")
+    log("\n[17/18] the session's first customer message...")
     df = add_first_message(df, events, args.words_cap, args.sentiment_cap)
 
-    log("\n[15/15] session metadata known at assignment...")
+    log("\n[18/18] session metadata known at assignment...")
     df = add_session_metadata(df, args.sessions, args.exploded)
 
     log(f"\nwriting {out_path} ...")
@@ -1230,7 +1552,10 @@ def main():
     log("\nNew columns")
     log("  alternative-varying (usable as clogit main effects):")
     log("      FCFS, fcfs_rank, stickiness, stickiness_streak, n_prior_agent_replies,")
-    log("      time_since_agent_last_replied, session_progress_left_customers, session_progress_total_customers,")
+    log("      time_since_agent_last_replied, customer_response_time (NA where is_agent_first_turn == 1),")
+    log("      session_words_so_far_customers, session_words_so_far_agent,")
+    log("      session_words_so_far_all_msg (= the first two added - never enter all three),")
+    log("      session_progress_left_customers, session_progress_total_customers,")
     log("      session_progress_pct_customers, session_progress_left_all_msg, session_progress_total_all_msg,")
     log("      session_progress_pct_all_msg, sentiment_type_turn,")
     log("      sentiment_positive, sentiment_negative, sentiment_neutral")
@@ -1243,6 +1568,9 @@ def main():
     log("      session_arrival_rank, session_queue_time, session_is_first_conv,")
     log("      session_origin, session_engagement_skill, session_initiator_type,")
     log("      session_workload_at_assignment")
+    log("    look-ahead (whole session - descriptive / segmentation only):")
+    log("      session_words_total, session_words_visitor, session_words_agent,")
+    log("      session_progress_total_*, session_progress_left_*, session_progress_pct_*")
     log("  truncated: number_words (original kept as number_words_raw)")
     log("             sentiment    (original kept as sentiment_raw)")
     log("             first_msg_number_words / first_msg_sentiment (originals kept as *_raw)")
@@ -1250,8 +1578,14 @@ def main():
         "  set-level - CONSTANT within a stratum, so interactions / sample splits only:"
     )
     log(
-        "      set_size, prev_reply_gap, shift_id, time_in_shift, hour, day_band, is_night, dow"
+        "      set_size, prev_reply_gap, shift_id, time_in_shift, hour, day_band, is_night, dow,"
     )
+    log(
+        "      "
+        + ", ".join(f"active_concurrency_{w // 60}min" for w in ACTIVE_WINDOWS)
+    )
+    log("  markers: is_agent_first_turn (1 = no earlier agent reply in the session,")
+    log("           so customer_response_time is NA - filter with src/filter_for_models.py)")
 
 
 if __name__ == "__main__":

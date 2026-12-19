@@ -262,6 +262,318 @@ model_7 = clogit(chosen ~ waiting_time * dow + waiting_time * hour + session_pro
 summary(model_7)
 ```
 
+# [**Customer behaviour variables**]{.underline}
+
+Added 2026-10-17 for the meeting with Galit, following her mail.
+
+Galit asked for three variables describing **the customer's message that the agent is looking at right now** — the pending turn, which she calls message **Y**. The sequence she describes is: the agent writes message **X**, the customer answers with **Y**, the agent then answers Y with **X+1**. Our existing `waiting_time` measures Y → T (how long the customer has been waiting). Her new variables describe Y itself.
+
+| Galit's variable | Column | Status |
+|------------------|------------------|-------------------------------------|
+| Sentiment of Y, **summed** over all consecutive customer rows | `sentiment` | ready — Stage 3 already sums it over the turn |
+| Number of words in Y, **summed** over all consecutive customer rows | `number_words` | ready — Stage 3 already sums it over the turn |
+| Customer response time (X → Y) | — | **not built yet**, pending Galit |
+
+`sentiment` and `number_words` are exactly what she asked for: Stage 3 aggregates the pending turn with a SUM over `sentiment, number_words, number_chars, number_lines, duration`, so on a multi-message turn the row already holds the total. This matters on the 11.2% of rows where the customer sent more than one message in a row.
+
+Both are the **capped** versions (`sentiment` winsorized to ±3, `number_words` capped at 200 — Stage 4 steps 10 and 9). The uncapped sums are kept as `sentiment_raw` and `number_words_raw`; there is a robustness cell for those at the end of this section.
+
+**Not to be confused with the controls.** `first_msg_sentiment` and `first_msg_number_words`, which appear in all seven baseline models, are the session's **first ever** customer message — one fixed value per session, describing how the conversation opened. They are not message Y. They agree with the turn columns on only 68% (sentiment) and 22% (words) of rows, and correlate just 0.23 and 0.31, so the two sets of variables are genuinely different things and can sit in the same model.
+
+**Two notes on the code below.**
+
+*The data file.* These models need both the `first_msg_*` controls and the turn columns, which only exist in `df_reg_ready_14_10_2026.csv` (86 columns). The file loaded at the top of this notebook, `df_reg_ready_03_10_2026.csv`, has 59 columns and no `first_msg_*` at all. The first cell below therefore reloads the newer file. That is safe for the cells above as well: the 59 columns of the older file are byte-identical in the newer one, so it is a strict superset.
+
+*The `df$` prefix.* The baseline models were run as `clogit(chosen ~ df$waiting_time_minutes + ... , data = df)`. Mixing `df$x` with `data = df` makes stargazer treat `df$waiting_time_minutes` and `waiting_time_minutes` as two different variables — which is why the combined table printed `waiting_time_minutes` on two separate rows — and it is the source of the `length of NULL cannot be changed` warnings. The cells below drop the `df$` prefix so the columns line up.
+
+[Loading the data and building the derived columns:]{.underline}
+
+```{r}
+library(survival)
+library(stargazer)
+
+df <- read.csv('df_reg_ready_14_10_2026.csv')
+
+df$waiting_time_minutes         <- df$waiting_time / 60
+df$waiting_time_squared_minutes <- df$waiting_time_minutes ^ 2
+
+cat("rows:", nrow(df), " choice sets:", length(unique(df$choice_set)), "\n")
+```
+
+[How much of the data can actually identify these coefficients:]{.underline}
+
+A conditional logit only learns from choice sets where the variable **differs between the alternatives**. Sets that are constant drop out of the likelihood. This is the first thing Galit is likely to ask about sentiment, so it is worth having the number ready.
+
+```{r}
+varies <- function(v) {
+  n <- tapply(df[[v]], df$choice_set, function(x) length(unique(x)))
+  sprintf("%-24s varies in %5.1f%% of sets (%s of %s)",
+          v, 100 * mean(n > 1), format(sum(n > 1), big.mark = ","),
+          format(length(n), big.mark = ","))
+}
+
+cat(sapply(c("sentiment", "number_words",
+             "first_msg_sentiment", "first_msg_number_words"), varies), sep = "\n")
+
+summary(df[, c("sentiment", "sentiment_raw", "number_words", "number_words_raw")])
+```
+
+Expected: `number_words` varies in \~96% of sets, but `sentiment` only in \~48% — so the sentiment coefficient is estimated on roughly 306,000 sets rather than all 635,000. Worth stating explicitly rather than letting it look like a weak effect.
+
+## [Baseline models (1–7), refitted without the `df$` prefix]{.underline}
+
+Same seven specifications as above, same two controls. Refitted here so the new models are compared against an identical baseline and the stargazer columns align.
+
+```{r}
+m1_base <- clogit(chosen ~ waiting_time_minutes + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m2_base <- clogit(chosen ~ waiting_time_minutes + waiting_time_squared_minutes + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m3_base <- clogit(chosen ~ FCFS + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m4_base <- clogit(chosen ~ waiting_time_minutes + session_progress_pct_all_msg + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m5_base <- clogit(chosen ~ waiting_time_minutes + session_progress_left_all_msg + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m6_base <- clogit(chosen ~ waiting_time_minutes * session_progress_pct_all_msg + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m7_base <- clogit(chosen ~ waiting_time_minutes * session_progress_left_all_msg + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+```
+
+## [A. Each variable on its own — sentiment of the turn]{.underline}
+
+```{r}
+m1_sent <- clogit(ch
+```
+
+```{r}
+# Table 1
+m1_sent <- clogit(chosen ~ sentiment  + strata(choice_set), data = df)
+m2_sent <- clogit(chosen ~ sentiment  + first_msg_sentiment + first_msg_number_words + strata(choice_set), data = df)
+m3_sent <- clogit(chosen ~ sentiment  * session_progress_pct_all_msg + first_msg_sentiment + first_msg_number_words + strata(choice_set), data = df)
+
+stargazer(m1_sent, m2_sent, m3_sent,
+          type = "text", out = "models_customer_behaviour_sentiment_17_10_2026.txt",
+          title = 'Customer behaviour: + sentiment of the turn (summed)')
+
+
+```
+
+```{r}
+# Table 2:
+
+m0_complexity <- clogit(chosen ~ sentiment + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+
+#m1_complexity <- clogit(chosen ~ sentiment + msgs_so_far_all + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df) 
+
+m2_complexity <- clogit(chosen ~ sentiment + session_progress_left_all_msg + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+
+#m3_complexity <- clogit(chosen ~ sentiment  * msgs_so_far_all + first_msg_sentiment + first_msg_number_words + strata(choice_set), data = df)
+
+m4_complexity <- clogit(chosen ~ sentiment  * session_progress_left_all_msg + first_msg_sentiment + first_msg_number_words + strata(choice_set), data = df)
+
+stargazer(m0_complexity, m2_complexity, m4_complexity,  
+        
+```
+
+```{r}
+# Table 3
+
+m1_h3 <- clogit(chosen ~ sentiment +  first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+
+
+m2_h3 <- clogit(chosen ~ sentiment + session_progress_pct_all_msg + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+
+
+m3_h3 <- clogit(chosen ~ sentiment * session_progress_pct_all_msg + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+
+
+stargazer(m1_h3, m2_h3, m3_h3,
+          type = "text", out = "models_customer_behaviour_sentiment_17_10_2026.txt",
+          title = 'Customer behaviour: + sentiment of the turn (summed)')
+
+```
+
+```{type = "text", out = "models_customer_behaviour_complexity_17_10_2026.txt",}
+          title = 'Customer behaviour: + sentiment of the turn (summed)')
+```
+
+```{r}
+# Table 4
+
+m1_h4 <- clogit(chosen ~ sentiment +  first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+
+
+m2_h4 <- clogit(chosen ~ sentiment * active_concurrency_10min  + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+
+
+m3_h4 <- clogit(chosen ~ sentiment * active_concurrency_8min  + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+
+m4_h4 <- clogit(chosen ~ sentiment * active_concurrency_12min  + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+
+
+stargazer(m1_h4, m2_h4, m3_h4, m4_h4, 
+          type = "text", out = "models_customer_behaviour_sentiment_17_10_2026.txt",
+          title = 'Customer behaviour: + sentiment of the turn (summed)')
+
+
+
+```
+
+```{behaviour: + sentiment of the turn (summed)')}
+
+
+```
+
+```{sen ~ waiting_time_minutes + sentiment + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)}
+m2_sent <- clogit(chosen ~ waiting_time_minutes + waiting_time_squared_minutes + sentiment + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m3_sent <- clogit(chosen ~ FCFS + sentiment + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m4_sent <- clogit(chosen ~ waiting_time_minutes + session_progress_pct_all_msg + sentiment + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m5_sent <- clogit(chosen ~ waiting_time_minutes + session_progress_left_all_msg + sentiment + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m6_sent <- clogit(chosen ~ waiting_time_minutes * session_progress_pct_all_msg + sentiment + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m7_sent <- clogit(chosen ~ waiting_time_minutes * session_progress_left_all_msg + sentiment + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+```
+
+```{r}
+stargazer(m1_sent, m2_sent, m3_sent, m4_sent, m5_sent, m6_sent, m7_sent,
+          type = "text", out = "models_customer_behaviour_sentiment_17_10_2026.txt",
+          title = 'Customer behaviour: + sentiment of the turn (summed)')
+```
+
+## [B. Each variable on its own — number of words in the turn]{.underline}
+
+```{r}
+m1_words <- clogit(chosen ~ waiting_time_minutes + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m2_words <- clogit(chosen ~ waiting_time_minutes + waiting_time_squared_minutes + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m3_words <- clogit(chosen ~ FCFS + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m4_words <- clogit(chosen ~ waiting_time_minutes + session_progress_pct_all_msg + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m5_words <- clogit(chosen ~ waiting_time_minutes + session_progress_left_all_msg + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m6_words <- clogit(chosen ~ waiting_time_minutes * session_progress_pct_all_msg + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m7_words <- clogit(chosen ~ waiting_time_minutes * session_progress_left_all_msg + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+```
+
+```{r}
+stargazer(m1_words, m2_words, m3_words, m4_words, m5_words, m6_words, m7_words,
+          type = "text", out = "models_customer_behaviour_words_17_10_2026.txt",
+          title = 'Customer behaviour: + number of words in the turn (summed)')
+```
+
+## [C. All customer behaviour variables together]{.underline}
+
+Customer response time is missing here — it is not built yet, pending Galit. Once it exists this is the cell that gets a third term added.
+
+```{r}
+m1_both <- clogit(chosen ~ waiting_time_minutes + sentiment + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m2_both <- clogit(chosen ~ waiting_time_minutes + waiting_time_squared_minutes + sentiment + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m3_both <- clogit(chosen ~ FCFS + sentiment + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m4_both <- clogit(chosen ~ waiting_time_minutes + session_progress_pct_all_msg + sentiment + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m5_both <- clogit(chosen ~ waiting_time_minutes + session_progress_left_all_msg + sentiment + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m6_both <- clogit(chosen ~ waiting_time_minutes * session_progress_pct_all_msg + sentiment + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m7_both <- clogit(chosen ~ waiting_time_minutes * session_progress_left_all_msg + sentiment + number_words + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+```
+
+```{r}
+stargazer(m1_both, m2_both, m3_both, m4_both, m5_both, m6_both, m7_both,
+          type = "text", out = "models_customer_behaviour_both_17_10_2026.txt",
+          title = 'Customer behaviour: + sentiment and number of words together')
+```
+
+## [The table to actually show Galit]{.underline}
+
+Her instruction was "a model for each variable separately, and a model for all together". This is that comparison on one baseline, so the four columns differ only in the customer behaviour terms and nothing else moves.
+
+```{r}
+stargazer(m1_base, m1_sent, m1_words, m1_both,
+          type = "text", out = "models_customer_behaviour_17_10_2026.txt",
+          title = 'Customer behaviour: baseline / + sentiment / + words / + both')
+```
+
+The same four-column comparison on the fullest specification (model 6, the interaction):
+
+```{r}
+stargazer(m6_base, m6_sent, m6_words, m6_both,
+          type = "text", out = "models_customer_behaviour_model6_17_10_2026.txt",
+          title = 'Customer behaviour on model 6: baseline / + sentiment / + words / + both')
+```
+
+## [Robustness: uncapped sentiment and word count]{.underline}
+
+Same models as section C, but with the raw turn sums instead of the capped versions. Nothing is dropped by the caps — both are winsorized, not filtered — so any difference here is purely the influence of the extreme tail (0.96% of rows for sentiment, 0.12% for words).
+
+```{r}
+m1_both_raw <- clogit(chosen ~ waiting_time_minutes + sentiment_raw + number_words_raw + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+m6_both_raw <- clogit(chosen ~ waiting_time_minutes * session_progress_pct_all_msg + sentiment_raw + number_words_raw + first_msg_number_words + first_msg_sentiment + strata(choice_set), data = df)
+
+stargazer(m1_both, m1_both_raw, m6_both, m6_both_raw,
+          type = "text", out = "models_customer_behaviour_raw_17_10_2026.txt",
+          title = 'Capped vs raw: (1)(3) capped, (2)(4) raw')
+```
+
+## [Open points to raise with Galit]{.underline}
+
+1.  **Customer response time (X → Y) is not built.** It is computable — I verified a from-events construction against an independent formula and they matched exactly on all 947,801 rows where both can be computed (median 74 s, no negative values, and only 0.13 correlation with `waiting_time`, so it is genuinely new information). The blocker is that **22.5% of rows have no X at all**: the customer's message opened the session, so there was no agent message to respond to. Dropping those rows costs 36% of rows and 35% of choice sets, and the loss is uneven — the chosen row is missing it 19% of the time versus 25% for non-chosen rows. Needs her call before it goes in.
+2.  **Sentiment coding.** These models use the linear term. CLAUDE.md issue #14 records that the provider's positive/negative/neutral categories fit far better (`sentiment_type_turn`, or the ready-made `sentiment_positive` / `sentiment_negative` / `sentiment_neutral` dummies — enter two of the three). The coding for the main model is still to be agreed with her.
+3.  **Clustered standard errors.** Choices made by the same agent are not independent. None of these models cluster yet; CLAUDE.md issue #14 recommends clustering by `id_rep` throughout.
+4.  **`flag == 1` sets** (12.9% of sets) mechanically determine FCFS and stickiness — see CLAUDE.md issue #11. They are included here; consider reporting `flag == 0` separately.
+
+# [**Table builder**]{.underline}
+
+Added 2026-11-01, for the meeting with Galit on 2026-11-02.
+
+`src/tables.R` holds one function, `reg_table()`, that turns a list of specifications into a stargazer table. The point is that the models are **not** written in advance: whatever Galit asks for, you add or edit one string and re-run the cell.
+
+**One string = one model = one column of the table.** The `chosen ~`, the two controls (`first_msg_number_words + first_msg_sentiment`) and `strata(choice_set)` are added automatically, so each string only holds the part that differs between columns.
+
+Arguments: `names` for column headers, `cluster = TRUE` for standard errors clustered by agent, `controls = ""` to drop the controls, `file = "x"` to write `x.txt` (readable) and `x.tex` (ready to paste into Overleaf). The `.tex` row labels come from the `PRETTY` list at the top of `src/tables.R` — edit it there.
+
+Two notes. The data file is `df_reg_ready_14_11_2026.csv` (99 columns), not the `df_reg_ready_03_10_2026.csv` loaded at the top of this notebook: the 59 columns of the older file are all present in the newer one, but `first_msg_number_words` and `first_msg_sentiment` exist **only** from the 86-column file onwards, so the baseline models cannot run on the older file at all. The 99 columns add `session_words_so_far_*` and `active_concurrency_5/8/10/12/15min`; the rows (1,372,356) and choice sets (635,035) are unchanged, so every earlier model reproduces exactly. The file name lives in one place, `DATA_FILE` at the top of `src/tables.R` — or override it per session with `load_reg_data("some_other_file.csv")`. And `cluster = TRUE` switches `clogit` to `method = "efron"`, because the default exact method refuses a robust variance; with exactly one chosen row per choice set the two give numerically identical coefficients (verified), only the standard errors differ.
+
+
+
+[How much of the data can identify each coefficient:]{.underline}
+
+A conditional logit only learns from choice sets where the variable **differs between the alternatives**; constant sets drop out of the likelihood.
+
+```{r}
+varies_in_sets(c("waiting_time", "sentiment", "number_words",
+                 "first_msg_sentiment", "first_msg_number_words"))
+```
+
+## [The seven baseline models]{.underline}
+
+The specifications agreed at the 14 October meeting, the ones in `models.txt`. Verified to reproduce that file coefficient for coefficient; the only difference is that `waiting_time_minutes` now appears on **one** row instead of two, because the `df$` prefix is gone.
+
+```{r}
+baseline_7 <- c(
+  "waiting_time_minutes",
+  "waiting_time_minutes + waiting_time_squared_minutes",
+  "FCFS",
+  "waiting_time_minutes + session_progress_pct_all_msg",
+  "waiting_time_minutes + session_progress_left_all_msg",
+  "waiting_time_minutes * session_progress_pct_all_msg",
+  "waiting_time_minutes * session_progress_left_all_msg")
+
+reg_table(baseline_7, file = "table_baseline_7",
+          title = "Baseline models: waiting time, FCFS and session progress")
+```
+
+The same seven with standard errors clustered by agent:
+
+```{r}
+reg_table(baseline_7, file = "table_baseline_7_clustered", cluster = TRUE,
+          title = "Baseline models, standard errors clustered by agent")
+```
+
+## [Whatever is asked for in the meeting]{.underline}
+
+Edit the strings, run the cell. Nothing else needs to change.
+
+```{r}
+reg_table(c("waiting_time_minutes",
+            "waiting_time_minutes + sentiment",
+            "waiting_time_minutes + number_words",
+            "waiting_time_minutes + sentiment + number_words"),
+          names = c("baseline", "+ sentiment", "+ words", "+ both"),
+          file  = "table_meeting",
+          title = "Customer behaviour variables of the pending turn")
+```
+
+**A warning about the two files from 17 October.** `models_customer_behaviour_sentiment_17_10_2026.txt` and `models_customer_behaviour_words_17_10_2026.txt` do **not** correspond to the code in the section above them. Model 5 is missing from both, so every column from 5 onwards is misnumbered, and the sentiment file additionally contains two models that appear nowhere in this notebook (one with a `sentiment:workload` interaction; its blank `workload` row is an artifact — `workload` is constant within a choice set, so clogit drops it). Regenerate them with `reg_table()` before using either one.
+
 # [**Survival models**]{.underline}
 
 level 1: log t (duration of the call) as a function of covariance
@@ -385,4 +697,54 @@ summary(mylogit)
 
 ```{r}
 df$anti_prioritization_without_last_lag_include_alone <- 1-df$prioritization_without_last_lag_include_alone
+```
+
+# [**H7 — AGENTS PRIORITIZE RESPONSIVE CUSTOMERS:**]{.underline}
+
+Customer RT = how long the **agent** waited for this customer to answer. Lower = more responsive, so H7 predicts a **negative** coefficient.
+
+Read the data once (\~10 sec). All 99 columns are here, so any variable can be typed straight into a formula below.
+
+```{r}
+library(survival)
+
+h7 <- read.csv('df_model_h7_A_22_11_2026.csv')
+
+h7$customer_rt_min  <- h7$customer_response_time / 60
+h7$waiting_time_min <- h7$waiting_time / 60
+```
+
+**The models.** Add or remove anything you like — just type the column name.
+
+```{r}
+# H7 on its own
+h7_m1 <- clogit(chosen ~ customer_rt_min +
+                  first_msg_sentiment + first_msg_number_words +
+                  strata(choice_set), data = h7)
+summary(h7_m1)
+
+# + waiting time (robustness: does RT survive controlling for the customer's wait?)
+h7_m2 <- clogit(chosen ~ customer_rt_min + waiting_time_min +
+                  first_msg_sentiment + first_msg_number_words +
+                  strata(choice_set), data = h7)
+summary(h7_m2)
+```
+
+Notes while playing with this:
+
+- `first_msg_sentiment` / `first_msg_number_words` are Stage 4's capped versions (±3 and 200). The uncapped ones are `first_msg_sentiment_raw` / `first_msg_number_words_raw` — the H7 coefficient is the same either way.
+- `clogit` **drops anything constant within a choice set**, so `workload`, `set_size`, `hour`, `flag` and `active_concurrency_*` come back `NA`. Use them as interactions instead, e.g. `customer_rt_min * workload`.
+- Never put `customer_rt_min`, `waiting_time_min` **and** `time_since_agent_last_replied` in one model: the third is exactly the sum of the first two.
+- `names(h7)` lists every available column.
+
+Clustered SEs by agent (optional — the plain SEs above are \~2x too small because each agent makes many choices):
+
+```{r}
+source('src/clogit_cluster.R')
+h7 <- h7[order(h7$choice_set), ]   # the helper needs the rows sorted by choice set
+
+# pass the formula's right-hand side as text; strata() is added for you
+h7_cl <- fit_cl("customer_rt_min + waiting_time_min + first_msg_sentiment + first_msg_number_words",
+                h7, "H7")
+coef_table(h7_cl)   # coef, odds ratio, clustered SE, z, p, 95% CI
 ```

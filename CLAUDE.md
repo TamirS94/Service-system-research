@@ -23,6 +23,7 @@ Code, docs, and the checker live in subfolders; **data CSVs stay in the repo roo
 
 ```
 src/          stage_1/2/3 + agent_unification.py + run_pipeline.py (orchestrator)
+              stage_4_analysis_prep.py + filter_for_models.py + tables.R (post-pipeline)
 validation/   official_checker_18_04.py + Algorithem_Checker.txt
 docs/         data_documentation.md + reference PDFs
 notebooks/    Choiceset_error_analysis.ipynb  (left in root historically; reads data from root)
@@ -45,6 +46,10 @@ Raw input: `raw_events_17_06.csv` (event-level, clean column names + `silent_aba
 | ✓    | `validation/official_checker_18_04.py`         | `df_choicesets_<date>.csv` (newest by default), `df_1_not_merged_2_merged.csv`, `df_exploded_all_data.csv` | validation report (stdout)                                                      |
 
 Stages 4 and 5 are **not** part of `run_pipeline.py` — they are post-pipeline steps, run by hand like the checker. Stage 5 reads the **Stage 3** table, not Stage 4's.
+| filter | `filter_for_models.py`                         | `df_reg_ready_<date>.csv` (newest by default)                                                                    | `df_model_<tags>_<date>.csv` (one model's estimation sample)                   |
+| ✓    | `validation/official_checker_18_04.py`         | `df_choicesets_<date>.csv` (newest by default), `df_1_not_merged_2_merged.csv`, `df_exploded_all_data.csv` | validation report (stdout)                                                      |
+
+Stage 4 is **not** part of `run_pipeline.py` — it is a post-pipeline analysis-prep step, run by hand like the checker. `src/filter_for_models.py` runs after it and carves one model's estimation sample out of the Stage 4 table (see **Filtering for a model** below).
 
 ---
 
@@ -171,7 +176,7 @@ python src/stage_4_analysis_prep.py --drop-no-chosen --fcfs-basis end_time
 python src/stage_4_analysis_prep.py --words-cap 200 --sentiment-cap 3
 ```
 
-Listed in **execution order** (the order the `[n/15]` steps print; #13–#14 below are the
+Listed in **execution order** (the order the `[n/18]` steps print — #15–#17 run as steps 9–11, right after #7; #13–#14 below are the
 current output `df_reg_ready_13_10_2026.csv`, 86 columns — see the end of #14). Numbers are from
 `df_choicesets_17_08_2026.csv` → `df_reg_ready_03_10_2026_v2.csv` (the current output: 56
 columns — the previous 55 plus `sentiment_raw` from the new sentiment cap; verified against
@@ -380,11 +385,86 @@ on **all** 1,372,356 rows.
 
     Steps 13–14 add 27 columns: `df_reg_ready_13_10_2026.csv` has **86 columns**; the 59
     columns of `df_reg_ready_03_10_2026.csv` are byte-identical (verified), same 1,372,356 rows.
+    - **Added 2026-11-07 (after the 2026-11-02 meeting): `session_words_total` /
+      `session_words_visitor` / `session_words_agent`** — the words written in the session,
+      joined from the same metadata row. Per **agent leg**, like every other `session_*`
+      column. Join safety (the worry from earlier joins in this project) checked explicitly:
+      `merged_session.csv` has 333,463 rows for 332,976 sessions, so `id_session` alone is
+      **not** a key — 479 transferred sessions have one row per leg and 477 of them carry
+      *different* word totals. The existing join is on (`id_session`, the choice set's agent)
+      and is positional (`get_indexer` + `take`, not a `merge`), so a duplicate key cannot
+      multiply rows; 0 of 1,372,356 rows were unmatched and 0 needed the first-subsession
+      fallback. Three sessions have the same agent on two legs (the join takes the first) —
+      **0 rows of the regression table** touch them. Content verified: `total_number_words ==
+      visitor + agent` on 100% of rows (`other_number_words` is counted elsewhere and is **not**
+      included), and the provider's visitor / agent totals equal the summed `number_words` of
+      that leg's type-1 / type-2 events in our Stage 1 stream on **100% of 316,614 legs**.
+      **Look-ahead** (they sum the whole session, including what is written after `T`), so
+      descriptive / segmentation only — same status as `session_progress_total_*`. The clean
+      counterpart is #17.
+15. **`customer_response_time` / `is_agent_first_turn`** — added 2026-11-07. The other side of
+    the clock: the turn's **first** customer message minus the agent's last reply in that
+    session at or before it — how long the **agent** waited for this customer to come back.
+    Alternative-varying, no look-ahead. Same packed-key `searchsorted` as #7, but cut at the
+    turn's own `end_time` and with `side="right"`, so a reply sharing the message's whole second
+    counts as having come first (Stage 1's canonical tie order and Stage 3's `>=` rule); response
+    time is 0 on a tie (0.27% of rows), never measured back to an older reply.
+    - **NA where the agent has not replied in that session yet** — the turn opens the session, so
+      there is nothing to measure from. `is_agent_first_turn = 1` marks exactly those rows:
+      **275,207 rows / 20.1%** on the 86-column table, in **35.5% of sets**, and **87,509** of
+      them are the *chosen* row. Filter with `src/filter_for_models.py`, never by hand.
+    - Identity check, run inside the step: on a normal (`flag == 0`) row the turn is unanswered,
+      so `customer_response_time + waiting_time == time_since_agent_last_replied` **exactly**
+      (verified 100%). It does **not** hold on the 12,298 `flag = 1` Option-3 rows, where
+      `waiting_time` is deliberately measured from the genuine reply — there the value refers to
+      the reconstructed, already-answered turn, which is a real number but not something the
+      agent was waiting for at `T`. Use `--flag0-only` to remove those sets.
+16. **`active_concurrency_10min` / `_5min` / `_8min` / `_12min` / `_15min`** — added 2026-11-07
+    (`_8min` / `_12min` added 2026-11-14). How many of the
+    agent's concurrent sessions were still *alive* just before the choice moment: a session
+    counts when **any** message in it, customer or agent, has `end_time` in `[T − window, T)`
+    (strictly before `T`, so the agent's own reply at `T` never counts itself). Counted over
+    Stage 2's **full concurrency pool** (every exploded row of the set, not only the
+    alternatives Stage 3 kept), so `active_concurrency_* <= workload` by construction (verified
+    0 violations).
+    - The point: `workload` counts a session from assignment to the generous `chat_end_time`
+      stamp even while nothing happens in it. On the full table the 10-minute count averages
+      **2.78 vs `workload` 6.03 — i.e. about half of "workload" is dead sessions**. Means by
+      window: 5 min 2.20, 8 min 2.60, 10 min 2.78, 12 min 2.94, 15 min 3.14 (37% / 43% / 46% /
+      49% / 52% of `workload`); median 2–3, max 15–16.
+    - The windows live in one place, `ACTIVE_WINDOWS` in `src/stage_4_analysis_prep.py`
+      (seconds; the first is the headline column). The builder is generic over the tuple, so
+      adding a window is a one-line change — that is how `_8min` / `_12min` were added on
+      2026-11-14. Invariants hold on the whole 1,372,356-row table: no NA, counts
+      non-decreasing in the window length, and every one `<= workload`.
+    - **Set-level** — constant within a stratum, like `workload` and `set_size` — so
+      interactions or sample splits only, never a main effect.
+17. **`session_words_so_far_customers` / `_agent` / `_all_msg`** — added 2026-11-07. How many
+    words the conversation holds **as of the choice moment**: the customer's messages up to and
+    including this turn, the agent's replies before `T`, and the two added. The clean,
+    no-look-ahead counterpart of the `session_words_*` totals in #14, and alternative-varying,
+    so these **can** be main effects.
+    - **Cut points are deliberately asymmetric.** Customer messages use `end_time <= T`, because
+      Stage 3 counts a message sharing the reply's whole second as pending (its `>=` rule), so
+      the turn the row describes is always fully inside the count — verified on the whole file
+      (`so_far_customers >= number_words_raw` on 100% of rows). Agent replies use a **strict**
+      `end_time < T`, so the reply the agent is writing at `T` never counts itself; including it
+      would push the chosen session's own reply length into a covariate of the chosen row.
+    - Counted over the **whole session**, not the agent's leg: a transferred session's new agent
+      still reads what the customer wrote to the previous one. That is why these can exceed the
+      per-leg `session_words_*` totals — 107 rows on the 400k test slice, **all** of them
+      transferred sessions (verified); the metadata step reports the count.
+    - `_all_msg == _customers + _agent` by construction, so **never put all three in one
+      model**.
+    - Test slice: medians 51 / 94 / 150 words, p90 185 / 330 / 499.
 
 **Which columns can be main effects.** clogit conditions on the stratum, so anything constant
 within a choice set drops out of the likelihood. Alternative-varying (usable): `FCFS`,
 `fcfs_rank`, `stickiness`, `stickiness_streak`, `n_prior_agent_replies`,
-`time_since_agent_last_replied`, `session_progress_left_customers`, `session_progress_total_customers`,
+`time_since_agent_last_replied`, `customer_response_time` (NA on the 20.1% of rows with
+`is_agent_first_turn == 1` — filter with `src/filter_for_models.py`),
+`session_words_so_far_customers` / `_agent` / `_all_msg` (enter at most two — the third is
+their sum), `session_progress_left_customers`, `session_progress_total_customers`,
 `session_progress_pct_customers`, `session_progress_left_all_msg`, `session_progress_total_all_msg`, `session_progress_pct_all_msg`,
 `sentiment_type_turn` (categorical — enter as dummies, neutral = 3 as reference), and its
 ready-made dummy form `sentiment_positive` / `sentiment_negative` / `sentiment_neutral` (enter
@@ -394,8 +474,11 @@ the three dummies), `first_msg_hour/day_band/is_night/dow`, `session_age`,
 `session_arrival_rank`, `session_queue_time`, `session_is_first_conv`, `session_origin`,
 `session_engagement_skill`, `session_initiator_type`, `session_workload_at_assignment`.
 Set-level — interactions or sample splits **only**: `set_size`,
-`prev_reply_gap`, `shift_id`, `time_in_shift`, `hour`, `day_band`, `is_night`, `dow`, and the
-pre-existing `workload`, `flag`, `chosen_time`, `id_rep`. Note `corr(workload, set_size) = 0.057` — open sessions and *waiting* sessions are nearly unrelated, so `workload` is not a
+`prev_reply_gap`, `shift_id`, `time_in_shift`, `hour`, `day_band`, `is_night`, `dow`,
+`active_concurrency_10min` / `_5min` / `_8min` / `_12min` / `_15min`, and the
+pre-existing `workload`, `flag`, `chosen_time`, `id_rep`.
+Alternative-varying but **look-ahead**, so descriptive only: `session_words_total` /
+`_visitor` / `_agent` and every `session_progress_*`. Note `corr(workload, set_size) = 0.057` — open sessions and *waiting* sessions are nearly unrelated, so `workload` is not a
 competition measure; `set_size` is.
 
 Runtime under a minute on the full table (dominated by loading the event stream and writing the CSV). Verified
@@ -403,7 +486,164 @@ row-by-row against the event stream on sampled sets (stickiness lag, FCFS pick,
 session_progress_left_customers index arithmetic, multi-message turns, `n_prior_agent_replies`,
 `time_since_agent_last_replied`, `session_progress_left_all_msg`/`session_progress_pct_all_msg`), and the
 turn-wise word cap on the whole file (max 200; exactly the 1,627 rows with a raw total above
-200 changed, each to 200).
+200 changed, each to 200). The three columns added on 2026-11-07 were brute-force verified on a
+400k-row test slice: `customer_response_time` + `is_agent_first_turn` on 300 random rows
+(300/300), `active_concurrency_5/10/15min` on 120 random sets recomputed from the exploded pool
+and the event stream (120/120) — and `_8min` / `_12min` the same way on 120 random sets of the
+full table (120/120, both windows), `session_words_*` on 300 rows against both the metadata row
+and the event stream (300/300), and `session_words_so_far_*` on 300 rows against the event
+stream (300/300) plus its three invariants on the whole slice.
+
+## Filtering for a model — `src/filter_for_models.py`
+
+Carves one model's estimation sample out of the Stage 4 table, **keeping the choice sets
+intact**. Needed because dropping rows breaks strata and `clogit` then discards the broken ones
+silently — the model still reports an N, it just is not the N you filtered.
+
+One rule, shared by every switch (the rule Stage 4 already uses for the `waiting_time`
+outliers): the flagged row is the **chosen** one → drop the whole set; the set has only
+`--min-set-size` rows → drop the whole set; otherwise → drop that row; then **re-check** for
+sets that fell below the minimum anyway (a 3-row set can lose two rows). A condition that is
+constant within a set (`flag`) is always a whole-set drop. Every step prints the rows and sets
+it removed, so an N can be traced back to the switches that produced it.
+
+```
+python src/filter_for_models.py --require-response-time            # newest df_reg_ready_*.csv
+python src/filter_for_models.py --flag0-only --out df_model_flag0.csv
+python src/filter_for_models.py --require-response-time --flag0-only --drop-no-chosen
+python src/filter_for_models.py --require time_since_agent_last_replied --dry-run
+```
+
+`--require-response-time` (rows with `is_agent_first_turn == 1`), `--require COL` (any column's
+NA rows, repeatable), `--flag0-only` (Known Issue #11), `--drop-no-chosen`, `--min-set-size N`
+(default 2), `--dry-run`. Output defaults to `df_model_<tags>_<date>.csv`.
+
+Verified against a naive per-set reimplementation of the rule on a 400k-row slice: identical row
+sets (126,403 rows / 59,648 sets), no NA left, no set below 2 alternatives, all columns kept.
+**Measured effect of `--require-response-time`** on `df_reg_ready_09_11_2026.csv` (97 columns):
+1,372,356 → **878,595 rows**, 635,035 → **410,209 sets (64%)**. The 308,243 flagged rows (22.5%)
+leave in three pieces — 217,919 sets dropped whole (120,545 for a flagged *chosen* row, 97,374
+more for the 2-row rule) = 451,536 rows, plus 35,326 single rows from surviving sets, plus 6,899
+sets that then fell below 2 alternatives. 146 no-chosen sets remain (add `--drop-no-chosen`).
+(An earlier pre-build estimate of ~799,061 rows / ~373,184 sets also counted the `flag = 1`
+Option-3 rows as undefined; the built column does define them, so the real sample is larger.)
+
+## H7 — "agents prioritize responsive customers" — `src/h7_models.R`
+
+Estimated 2026-11-22 for the 2026-11-22 meeting. Measure: **`customer_response_time`**
+(Stage 4 #15) in **minutes, linear** (advisor's choice; the variable is heavily skewed —
+median 1.25 min, p99 67 min, max 447 min — so a log form is the obvious robustness check if
+the slope looks tail-driven). H7 predicts a **negative** coefficient. All models are
+`flag == 0` only (on Option-3 rows the value describes an already-answered turn, Known Issue
+#11) and have one chosen row per set.
+
+**The undefined-first-turn problem and the two samples.** `customer_response_time` is NA on a
+session's opening turn (`is_agent_first_turn == 1`): 308,243 rows / 22.5%, 120,545 of them the
+*chosen* row. The advisor named both routes and both were built:
+
+| | sample | built by |
+|---|---|---|
+| **A** restricted | 799,061 rows / 373,184 sets | `filter_for_models.py --require-response-time --flag0-only --drop-no-chosen` → `df_model_h7_A_22_11_2026.csv` |
+| **B** full, RT = 0 on first turns | 1,189,165 rows / 552,753 sets | `filter_for_models.py --flag0-only --drop-no-chosen` → `df_model_h7_B_22_11_2026.csv` |
+
+**Result — H7 is supported on both.** A + controls: `crt_min` **−0.0086** (clustered SE
+0.0003), OR 0.9914 per minute, so **≈ −8% odds per 10 extra minutes** of customer response
+time. B, main effect + interaction: `crt_min0` −0.0070, interaction with
+`session_progress_pct_all_msg` −0.0019 (p = 0.038) — the responsiveness penalty gets slightly
+*stronger* later in the conversation. `is_agent_first_turn` itself is strongly negative
+(−0.642, OR 0.53): an opening turn is chosen far less often than a continuing one, which is
+also why route A's sample restriction is not innocuous.
+
+**The advisor's caveat is real and now quantified.** `A0` (sample A) and `C` (sample B) are the
+*identical* specification — controls + `waiting_time`, no RT — so they differ **only** in the
+sample. Restricting to A moves the other coefficients a lot: `words100` **−78%**, `stickiness`
+**+92%**, `waiting_time` **+21%**, both sentiment dummies ~**+30%**. Separately, adding the RT
+term on a fixed sample (A0 → A2) mostly hits `stickiness` (**−27%**) — RT and stickiness both
+pick up recent agent–customer contact. Reported in `table_h7_composition_22_11_2026.txt` and in
+the `composition check` block of `table_h7_summaries_22_11_2026.txt`. **So A's coefficients
+other than RT are not comparable with the other models' tables.**
+
+**Two specification notes to raise, not settled:**
+- Her route B, taken literally ("only as an interaction"), forces the RT effect to be exactly 0
+  at `pct = 0`. Both versions are reported (`B1` interaction only, `B2` main + interaction);
+  `B2` is the honest one. Coding first turns as `0` also makes them look maximally responsive,
+  which is why `is_agent_first_turn` enters as its own dummy.
+- `session_progress_pct_all_msg` is **look-ahead** (Stage 4 #4), so B's interaction is
+  descriptive, not a clean control. The no-look-ahead stage measure is `n_prior_agent_replies`.
+
+**The three clocks are collinear — only two may ever enter.**
+`customer_response_time + waiting_time == time_since_agent_last_replied` **exactly** (verified
+947,801/947,801 flag=0 defined rows). The models keep RT + `waiting_time` and never include the
+sum.
+
+**Clustered SEs.** `clogit`'s exact method cannot produce dfbeta residuals, so
+`cluster(id_rep)` **errors out**. `src/h7_models.R` therefore builds the sandwich by hand from
+the exact conditional-logit stratum score `s_i = Σ_j (y_ij − p_ij) x_ij`, aggregated to agents
+(valid because every set has exactly one chosen row). Validated by `max|Σ score| ≈ 1e-7` at the
+MLE. Clustering by agent (~900 clusters) inflates SEs **1.9–2.8×** over the naive ones, so plain
+clogit SEs on this data are badly too small — as Known Issue #14 anticipated.
+
+### The advisor's specification — `src/h7_models_simple.R` (this is the one to show)
+
+Asked for on 2026-11-22: **customer RT (minutes) + exactly two controls** — the **first
+customer message's sentiment and word count** — and nothing else; waiting time (minutes) added
+only as a robustness column. The controls enter **as stored**, one linear term each:
+`first_msg_sentiment` (winsorized to ±3; in sample A 83.1% are 0, 14.0% negative, 2.9%
+positive) and `first_msg_number_words` (capped at 200; median 14, p99 100, 1,202 rows capped).
+The richer control set below (`n_messages`, turn words/sentiment, `stickiness`, `pct`, the
+first-turn dummy) was **rejected** — keep those models only as background.
+
+Four columns, A and B each with and without waiting time:
+
+| | A | A + wait | B | B + wait |
+|---|---|---|---|---|
+| Customer RT (min) | **−0.0108** (0.0004) | **−0.0104** (0.0003) | **−0.0076** (0.0003) | **−0.0076** (0.0003) |
+| Waiting time (min) | — | −0.0614 (0.0024) | — | −0.0534 (0.0021) |
+| First msg sentiment | +0.0176 (0.0058) | +0.0217 (0.0048) | +0.0043 (0.0049) n.s. | +0.0034 (0.0040) n.s. |
+| First msg words | −0.0010 (0.0002) | −0.0007 (0.0001) | −0.0010 (0.0002) | −0.0008 (0.0001) |
+
+**H7 holds in all four**, and the RT coefficient is essentially unchanged by adding waiting time
+(−0.0108 → −0.0104), so it is not just picking up the customer's wait. OR 0.9892 per minute =
+**≈ −10% odds per 10 extra minutes** of customer response time. Two side findings: a more
+**positive opening message** is chosen *more* often (significant in A, not in B — opposite in
+sign to the *turn*-level sentiment effect of Known Issue #14, which is negative for both signs),
+and a **longer opening message** is chosen slightly *less* often.
+
+Outputs `table_h7_simple_22_11_2026.txt` / `.tex` / `_summaries.txt`. The summaries file also
+carries `B1d` / `B2d` — sample B with an explicit `is_agent_first_turn` dummy — kept out of the
+main table because the advisor did not want it, but worth having: coding RT = 0 on a first turn
+otherwise makes those rows look maximally responsive. Shared cluster-robust helper in
+`src/clogit_cluster.R` (sourced by both H7 scripts).
+
+**Changing the specification — one block.** `src/h7_models_simple.R` has an `EDIT HERE` block
+at the top holding *everything* about which variables are in which model:
+- `CONTROLS` — the covariates every model shares. Add a column name, optionally add a `LABELS`
+  entry, done; the list of columns read from the CSVs is derived from it, and a name that is not
+  in the table fails with `column(s) not in <file>: <name>` instead of an obscure R error.
+- `MODELS` — the table's four columns (which RT variant, whether `wt_min` is in, the column
+  header). `MODELS_EXTRA` is the same for the summaries-only `B1d` / `B2d`.
+- `LABELS` — covariate labels looked up **by name**, pre-filled for ~15 likely additions.
+- Derived in `read_slim`, usable in any formula: `crt_min`, `crt_min0`, `wt_min`.
+Then `Rscript src/h7_models_simple.R` (~30 s). Note that clogit drops anything constant within
+a choice set, so `workload` / `set_size` / `hour` / `active_concurrency_*` come out `NA`.
+
+**stargazer gotchas** hit while building these — all three cost a silently wrong table, and the
+script now avoids all of them:
+1. `covariate.labels` is positional against stargazer's **own** union order of covariates, not
+   formula order, so a label list in formula order mislabels every row while the numbers stay
+   right. **Fixed by not using it**: pretty names are written onto `names(m$coefficients)` and
+   stargazer matches them by name.
+2. If you rename the coefficients, the `se` / `p` vectors must be renamed to match, or
+   stargazer silently drops **every standard error and significance star**.
+3. In `notes` it **strips text between underscores** (`id_rep` printed as `id`), so note text
+   must avoid underscores.
+
+**Outputs (richer, superseded control set):** `table_h7_22_11_2026.txt` / `.tex` (5 columns: A, A+controls, C, B1, B2),
+`table_h7_composition_22_11_2026.txt` / `.tex`, `table_h7_summaries_22_11_2026.txt`
+(odds ratios, CIs, the composition decomposition). Re-run with `Rscript src/h7_models.R` from
+the repo root; it needs only `survival` + `stargazer` (no `data.table` on this machine).
+
+---
 
 ## Stage 5 — Performance tables (prioritization counts, throughput, 1/LOS)
 
@@ -534,6 +774,8 @@ Segmented sampling via `choose_choicets` / `segment_choice`, now seeded (`--seed
 | `waiting_time` | `T` − clock start: the **first** pending message normally, the **genuine reply** on an Option-3 row |
 | `workload`     | concurrent session count (raw`len(concurrent_sessions)`)                                                         |
 | `chosen`       | 1 for the replied-to session, 0 otherwise                                                                          |
+| `customer_response_time` | turn's first message − the agent's previous reply in that session (the **agent's** wait); NA where `is_agent_first_turn = 1` |
+| `active_concurrency_*` | concurrent sessions with any message (either side) in the last 5 / 8 / 10 / 12 / 15 min before `T` |
 
 **event_type:** 1=visitor msg, 2=agent reply, 7=leaves queue (agent first sees session), 8/9=parallel-chat overhead (dropped).
 **outcome:** 1=served, 2=served+transferred, 3=silent abandonment, 4=known abandonment, 5=reject invite, 6=no survey.

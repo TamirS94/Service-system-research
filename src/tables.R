@@ -17,6 +17,7 @@
 library(survival)
 library(stargazer)
 
+TABLE_DIR <- "tables"                        # where reg_table() writes .txt/.tex
 DATA_FILE <- "df_reg_ready_14_11_2026.csv"   # 99 columns; first_msg_* controls, the
                                              # session_words_so_far_* and
                                              # active_concurrency_5/8/10/12/15min columns
@@ -364,6 +365,9 @@ reg_table <- function(specs,
   sg("text")                                           # printed to the console
 
   if (!is.null(file)) {
+    # Tables go to tables/ unless the name already includes a folder.
+    if (dirname(file) == ".") file <- file.path(TABLE_DIR, file)
+    dir.create(dirname(file), showWarnings = FALSE, recursive = TRUE)
     sg("text", out = paste0(file, ".txt"))
     tex <- texify(capture.output(sg("latex", header = FALSE,
                                     font.size = font.size, label = label,

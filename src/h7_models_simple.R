@@ -87,7 +87,7 @@ LABELS <- c(
 
 A_FILE <- "df_model_h7_A_22_11_2026.csv"
 B_FILE <- "df_model_h7_B_22_11_2026.csv"
-OUT    <- "table_h7_simple_22_11_2026"
+OUT    <- "tables/table_h7_simple_22_11_2026"
 
 # Columns read from the CSVs: the fixed ones the script derives from, plus
 # whatever CONTROLS asks for. Built automatically, so adding a control needs

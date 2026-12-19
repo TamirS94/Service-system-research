@@ -28,7 +28,7 @@ suppressPackageStartupMessages({library(survival); library(stargazer)})
 
 A_FILE <- "df_model_h7_A_22_11_2026.csv"
 B_FILE <- "df_model_h7_B_22_11_2026.csv"
-OUT    <- "table_h7"
+OUT    <- "tables/table_h7"
 
 NEED <- c("choice_set", "chosen", "id_rep", "customer_response_time",
           "is_agent_first_turn", "waiting_time", "session_progress_pct_all_msg",
